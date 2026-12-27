@@ -1,0 +1,256 @@
+diff -ru a/src/backend/access/nbtree/nbtsearch.c b/src/backend/access/nbtree/nbtsearch.c
+--- a/src/backend/access/nbtree/nbtsearch.c	2026-11-17 05:02:58
++++ b/src/backend/access/nbtree/nbtsearch.c	2026-12-27 08:34:55
+@@ -17,12 +17,16 @@
+ 
+ #include "access/nbtree.h"
+ #include "access/relscan.h"
++#include "access/tableam.h"
+ #include "access/xact.h"
++#include "catalog/pg_namespace_d.h"
+ #include "executor/instrument_node.h"
+ #include "miscadmin.h"
+ #include "pgstat.h"
+ #include "storage/predicate.h"
++#include "utils/guc.h"
+ #include "utils/lsyscache.h"
++#include "utils/memutils.h"
+ #include "utils/rel.h"
+ 
+ 
+@@ -31,6 +35,7 @@
+ 							Buffer buf, bool forupdate, BTStack stack,
+ 							int access);
+ static OffsetNumber _bt_binsrch(Relation rel, BTScanInsert key, Buffer buf);
++static OffsetNumber _bt_binsrch_page(Relation rel, BTScanInsert key, Page page);
+ static int	_bt_binsrch_posting(BTScanInsert key, Page page,
+ 								OffsetNumber offnum);
+ static inline void _bt_returnitem(IndexScanDesc scan, BTScanOpaque so);
+@@ -73,6 +78,160 @@
+ }
+ 
+ /*
++ * Experiment (pg-parallel-scaling): searches of a TOAST index may read the
++ * pages above the leaves from copies that belong to the session, so that they
++ * neither pin nor lock the shared pages.  toast_index_private is a sum of
++ *		1	the root page
++ *		2	the internal pages below the root
++ *		4	visit (pin and lock) the shared page as well, although the search
++ *			itself uses the copy: a control, with the copies in use and the
++ *			sharing still there
++ * 0 is the released code.  A copy can be out of date.  That is the situation of
++ * a search that has read a page just before it was split: the next level is
++ * always checked and the search moves right there.  Copies are dropped when
++ * the relcache entry of the index has been rebuilt.  Page deletion followed by
++ * reuse of the page is NOT handled: this is for tables that nobody writes to.
++ */
++int			toast_index_private = 0;
++
++#define BT_PRIVATE_SLOTS 256
++#define BT_PRIVATE_PROBES 8
++
++typedef struct BTPrivatePage
++{
++	RelFileLocator rloc;
++	BlockNumber blkno;			/* InvalidBlockNumber: empty */
++	char	   *page;
++} BTPrivatePage;
++
++static BTPrivatePage *bt_private = NULL;
++
++static inline uint32
++_bt_private_slot(Relation rel, BlockNumber blkno, int probe)
++{
++	return (blkno + rel->rd_locator.relNumber * 31 + probe) % BT_PRIVATE_SLOTS;
++}
++
++static inline Page
++_bt_private_get(Relation rel, BlockNumber blkno)
++{
++	if (bt_private == NULL || blkno == InvalidBlockNumber)
++		return NULL;
++	for (int i = 0; i < BT_PRIVATE_PROBES; i++)
++	{
++		BTPrivatePage *p = &bt_private[_bt_private_slot(rel, blkno, i)];
++
++		if (p->blkno == blkno && RelFileLocatorEquals(p->rloc, rel->rd_locator))
++			return (Page) p->page;
++	}
++	return NULL;
++}
++
++static pg_noinline Page
++_bt_private_put(Relation rel, BlockNumber blkno, Page page)
++{
++	BTPrivatePage *p = NULL;
++
++	if (bt_private == NULL)
++	{
++		bt_private = MemoryContextAllocZero(TopMemoryContext, BT_PRIVATE_SLOTS * sizeof(BTPrivatePage));
++		for (int i = 0; i < BT_PRIVATE_SLOTS; i++)
++			bt_private[i].blkno = InvalidBlockNumber;
++	}
++	/* the slot that holds the page already, else an empty one, else the first */
++	for (int i = 0; i < BT_PRIVATE_PROBES; i++)
++	{
++		BTPrivatePage *q = &bt_private[_bt_private_slot(rel, blkno, i)];
++
++		if (q->blkno == blkno && RelFileLocatorEquals(q->rloc, rel->rd_locator))
++		{
++			p = q;
++			break;
++		}
++		if (p == NULL && q->blkno == InvalidBlockNumber)
++			p = q;
++	}
++	if (p == NULL)
++		p = &bt_private[_bt_private_slot(rel, blkno, 0)];
++	if (p->page == NULL)
++		p->page = MemoryContextAllocAligned(TopMemoryContext, BLCKSZ, PG_IO_ALIGN_SIZE, 0);
++	memcpy(p->page, page, BLCKSZ);
++	p->rloc = rel->rd_locator;
++	p->blkno = blkno;
++	return (Page) p->page;
++}
++
++static pg_noinline void
++_bt_private_forget(Relation rel)
++{
++	for (int i = 0; bt_private != NULL && i < BT_PRIVATE_SLOTS; i++)
++		if (RelFileLocatorEquals(bt_private[i].rloc, rel->rd_locator))
++			bt_private[i].blkno = InvalidBlockNumber;
++}
++
++/* _bt_search for BT_READ without a stack, see above */
++static void
++_bt_search_private(Relation rel, BTScanInsert key, Buffer *bufP)
++{
++	Buffer		buf = InvalidBuffer;
++	BlockNumber blkno = InvalidBlockNumber;
++	bool		root = true;
++	bool		leafnext = false;
++
++	if (rel->rd_amcache == NULL)
++		_bt_private_forget(rel);
++	else
++		blkno = ((BTMetaPageData *) rel->rd_amcache)->btm_fastroot;
++
++	for (;;)
++	{
++		bool		use = !leafnext && (toast_index_private & (root ? 1 : 2)) != 0;
++		Page		page = use ? _bt_private_get(rel, blkno) : NULL;
++		BTPageOpaque opaque;
++		IndexTuple	itup;
++
++		/* the check of _bt_moveright; if it fails, take the shared page */
++		if (page != NULL)
++		{
++			opaque = BTPageGetOpaque(page);
++			if (!P_RIGHTMOST(opaque) &&
++				_bt_compare(rel, key, page, P_HIKEY) >= (key->nextkey ? 0 : 1))
++				page = NULL;
++		}
++
++		if (page == NULL || (toast_index_private & 4) != 0)
++		{
++			Page		shared;
++
++			if (root)
++				buf = _bt_getroot(rel, NULL, BT_READ);
++			else
++				buf = _bt_relandgetbuf(rel, buf, blkno, BT_READ);
++			if (!BufferIsValid(buf))
++				break;			/* empty index */
++			buf = _bt_moveright(rel, NULL, key, buf, false, NULL, BT_READ);
++			shared = BufferGetPage(buf);
++			if (P_ISLEAF(BTPageGetOpaque(shared)))
++				break;
++			if (page == NULL)
++				page = use ? _bt_private_put(rel, BufferGetBlockNumber(buf), shared) : shared;
++		}
++		else if (BufferIsValid(buf))
++		{
++			/* the parent was a shared page: done with it */
++			_bt_relbuf(rel, buf);
++			buf = InvalidBuffer;
++		}
++
++		itup = (IndexTuple) PageGetItem(page, PageGetItemId(page, _bt_binsrch_page(rel, key, page)));
++		blkno = BTreeTupleGetDownLink(itup);
++		leafnext = BTPageGetOpaque(page)->btpo_level == 1;
++		root = false;
++	}
++	*bufP = buf;
++}
++
++/*
+  *	_bt_search() -- Search the tree for a particular scankey,
+  *		or more precisely for the first leaf page it could be on.
+  *
+@@ -107,6 +266,13 @@
+ 	Assert(access == BT_READ || access == BT_WRITE);
+ 	Assert(access == BT_READ || heaprel != NULL);
+ 
++	if (unlikely(toast_index_private != 0) && access == BT_READ && !returnstack &&
++		rel->rd_rel->relnamespace == PG_TOAST_NAMESPACE)
++	{
++		_bt_search_private(rel, key, bufP);
++		return NULL;
++	}
++
+ 	/* Get the root page to start with */
+ 	*bufP = _bt_getroot(rel, heaprel, access);
+ 
+@@ -345,14 +511,20 @@
+ 			BTScanInsert key,
+ 			Buffer buf)
+ {
+-	Page		page;
++	return _bt_binsrch_page(rel, key, BufferGetPage(buf));
++}
++
++static OffsetNumber
++_bt_binsrch_page(Relation rel,
++				 BTScanInsert key,
++				 Page page)
++{
+ 	BTPageOpaque opaque;
+ 	OffsetNumber low,
+ 				high;
+ 	int32		result,
+ 				cmpval;
+ 
+-	page = BufferGetPage(buf);
+ 	opaque = BTPageGetOpaque(page);
+ 
+ 	/* Requesting nextkey semantics while using scantid seems nonsensical */
+diff -ru a/src/backend/utils/misc/guc_parameters.dat b/src/backend/utils/misc/guc_parameters.dat
+--- a/src/backend/utils/misc/guc_parameters.dat	2026-12-26 21:35:48
++++ b/src/backend/utils/misc/guc_parameters.dat	2026-12-27 08:34:18
+@@ -3160,6 +3160,15 @@
+   show_hook => 'show_timing_clock_source',
+ },
+ 
++{ name => 'toast_index_private', type => 'int', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
++  short_desc => 'Search TOAST indexes in private copies of upper pages: 1 root, 2 below the root, 4 visit the shared pages too.',
++  flags => 'GUC_NOT_IN_SAMPLE',
++  variable => 'toast_index_private',
++  boot_val => '0',
++  min => '0',
++  max => '7',
++},
++
+ { name => 'trace_connection_negotiation', type => 'bool', context => 'PGC_POSTMASTER', group => 'DEVELOPER_OPTIONS',
+   short_desc => 'Logs details of pre-authentication connection handshake.',
+   flags => 'GUC_NOT_IN_SAMPLE',
+diff -ru a/src/include/access/tableam.h b/src/include/access/tableam.h
+--- a/src/include/access/tableam.h	2026-12-27 08:34:55
++++ b/src/include/access/tableam.h	2026-12-27 08:34:55
+@@ -33,6 +33,7 @@
+ extern PGDLLIMPORT bool synchronize_seqscans;
+ 
+ /* experiment: order of the blocks inside a group, and a position trace (heapam.c) */
++extern PGDLLIMPORT int toast_index_private;
+ extern PGDLLIMPORT int scan_order_mode;
+ extern PGDLLIMPORT int scan_order_group;
+ extern PGDLLIMPORT int scan_order_key;

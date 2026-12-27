@@ -1,0 +1,346 @@
+diff -ru a/src/backend/access/heap/heapam.c b/src/backend/access/heap/heapam.c
+--- a/src/backend/access/heap/heapam.c	2026-12-23 15:44:51
++++ b/src/backend/access/heap/heapam.c	2026-12-23 15:54:36
+@@ -31,6 +31,8 @@
+  */
+ #include "postgres.h"
+ 
++#include <time.h>
++
+ #include "access/heapam.h"
+ #include "access/heaptoast.h"
+ #include "access/hio.h"
+@@ -46,13 +48,16 @@
+ #include "executor/instrument_node.h"
+ #include "pgstat.h"
+ #include "port/pg_bitutils.h"
++#include "storage/ipc.h"
+ #include "storage/lmgr.h"
+ #include "storage/predicate.h"
+ #include "storage/proc.h"
+ #include "storage/procarray.h"
+ #include "utils/datum.h"
++#include "utils/guc.h"
+ #include "utils/injection_point.h"
+ #include "utils/inval.h"
++#include "utils/memutils.h"
+ #include "utils/spccache.h"
+ #include "utils/syscache.h"
+ 
+@@ -287,6 +292,178 @@
+ }
+ 
+ /*
++ * Experiment (pg-parallel-scaling): each session may read the blocks of a heap
++ * in a slightly different order.
++ *
++ * The heap is cut into groups of scan_order_group blocks.  A scan goes through
++ * the groups in the usual order; inside a group the order depends on
++ * scan_order_mode:
++ *		0	the usual order
++ *		1	rotated by scan_order_key blocks
++ *		2	a fixed pseudo-random permutation made from scan_order_key; runs of
++ *			scan_order_run neighbouring blocks stay together
++ * When the heap ends inside its last group, that group keeps the usual order.
++ * The mapping is then a bijection on the blocks of the heap: every block is
++ * read exactly once, whatever block the scan starts at.  Scans limited to a
++ * range of blocks, parallel scans and scans whose caller needs the physical
++ * order are left alone.
++ */
++int			scan_order_mode = 0;
++int			scan_order_group = 32;
++int			scan_order_key = 0;
++int			scan_order_run = 1;
++int			scan_trace_every = 0;
++
++#define SCAN_ORDER_MAX_GROUP 8192
++
++static uint16 scan_order_fwd[SCAN_ORDER_MAX_GROUP];
++static uint16 scan_order_inv[SCAN_ORDER_MAX_GROUP];
++static int	scan_order_made_mode = 0;
++static int	scan_order_made_group = 0;
++static int	scan_order_made_key = 0;
++static int	scan_order_made_run = 0;
++
++static pg_noinline void
++scan_order_make(HeapScanDesc scan)
++{
++	int			g = scan->rs_order_group;
++	uint64		x = (uint64) scan->rs_order_key + 1;
++
++	for (int i = 0; i < g; i++)
++		scan_order_fwd[i] = (scan->rs_order_mode == 1) ?
++			(uint16) (((uint32) i + (uint32) scan->rs_order_key) & (g - 1)) : (uint16) i;
++	if (scan->rs_order_mode == 2)
++	{
++		int			run = scan->rs_order_run;
++
++		/* the order of the runs: Fisher-Yates, random numbers from splitmix64 */
++		for (int i = g / run - 1; i > 0; i--)
++		{
++			uint64		z = (x += UINT64CONST(0x9E3779B97F4A7C15));
++			int			j;
++			uint16		t;
++
++			z = (z ^ (z >> 30)) * UINT64CONST(0xBF58476D1CE4E5B9);
++			z = (z ^ (z >> 27)) * UINT64CONST(0x94D049BB133111EB);
++			z ^= z >> 31;
++			j = (int) (z % (uint64) (i + 1));
++			t = scan_order_fwd[i];
++			scan_order_fwd[i] = scan_order_fwd[j];
++			scan_order_fwd[j] = t;
++		}
++		/* from the order of the runs to the order of the blocks, last run first */
++		for (int i = g - 1; run > 1 && i >= 0; i--)
++			scan_order_fwd[i] = scan_order_fwd[i / run] * run + i % run;
++	}
++	for (int i = 0; i < g; i++)
++		scan_order_inv[scan_order_fwd[i]] = (uint16) i;
++	scan_order_made_mode = scan->rs_order_mode;
++	scan_order_made_group = scan->rs_order_group;
++	scan_order_made_key = scan->rs_order_key;
++	scan_order_made_run = scan->rs_order_run;
++}
++
++static inline BlockNumber
++scan_order_apply(HeapScanDesc scan, BlockNumber block, bool inverse)
++{
++	BlockNumber g,
++				base;
++
++	if (likely(scan->rs_order_mode == 0) || block == InvalidBlockNumber ||
++		scan->rs_numblocks != InvalidBlockNumber)
++		return block;
++	g = (BlockNumber) scan->rs_order_group;
++	base = block & ~(g - 1);
++	if (scan->rs_nblocks - base < g)
++		return block;
++	if (unlikely(scan_order_made_mode != scan->rs_order_mode ||
++				 scan_order_made_group != scan->rs_order_group ||
++				 scan_order_made_key != scan->rs_order_key ||
++				 scan_order_made_run != scan->rs_order_run))
++		scan_order_make(scan);
++	return base + (inverse ? scan_order_inv : scan_order_fwd)[block & (g - 1)];
++}
++
++/*
++ * Position trace: the time (CLOCK_MONOTONIC, ns) of every scan_trace_every-th
++ * page of each serial scan of a heap of 1000 blocks or more, kept in memory
++ * and written to /tmp/scantrace/<application_name>.txt when the backend exits.
++ * One line per scan: every, blocks, the times, and the time of the end.
++ */
++static int64 *scan_trace_buf = NULL;
++static int	scan_trace_n = 0;
++static int	scan_trace_cap = 0;
++static HeapScanDesc scan_trace_cur = NULL;
++static uint32 scan_trace_pages = 0;
++
++static void
++scan_trace_dump(int code, Datum arg)
++{
++	char		path[MAXPGPATH];
++	FILE	   *file;
++
++	snprintf(path, sizeof(path), "/tmp/scantrace/%s.txt", application_name);
++	file = fopen(path, "a");
++	if (file == NULL)
++		return;
++	for (int i = 0; i < scan_trace_n; i++)
++	{
++		if (scan_trace_buf[i] == -1)
++			fputs(i == 0 ? "" : "\n", file);
++		else
++			fprintf(file, INT64_FORMAT " ", scan_trace_buf[i]);
++	}
++	fputs("\n", file);
++	fclose(file);
++}
++
++static void
++scan_trace_push(int64 v)
++{
++	if (scan_trace_n == scan_trace_cap)
++	{
++		if (scan_trace_buf == NULL)
++		{
++			scan_trace_cap = 65536;
++			scan_trace_buf = MemoryContextAlloc(TopMemoryContext, scan_trace_cap * sizeof(int64));
++			on_proc_exit(scan_trace_dump, 0);
++		}
++		else
++		{
++			scan_trace_cap *= 2;
++			scan_trace_buf = repalloc(scan_trace_buf, scan_trace_cap * sizeof(int64));
++		}
++	}
++	scan_trace_buf[scan_trace_n++] = v;
++}
++
++static pg_noinline void
++scan_trace_point(HeapScanDesc scan)
++{
++	struct timespec ts;
++	bool		end = !BufferIsValid(scan->rs_cbuf);
++
++	if (scan->rs_nblocks < 1000 || (end && scan_trace_cur != scan))
++		return;
++	if (scan_trace_cur != scan)
++	{
++		scan_trace_cur = scan;
++		scan_trace_pages = 0;
++		scan_trace_push(-1);
++		scan_trace_push(scan_trace_every);
++		scan_trace_push(scan->rs_nblocks);
++	}
++	if (end || scan_trace_pages % (uint32) scan_trace_every == 0)
++	{
++		clock_gettime(CLOCK_MONOTONIC, &ts);
++		scan_trace_push((int64) ts.tv_sec * INT64CONST(1000000000) + ts.tv_nsec);
++	}
++	scan_trace_pages++;
++	if (end)
++		scan_trace_cur = NULL;
++}
++
++/*
+  * Streaming read API callback for serial sequential and TID range scans.
+  * Returns the next block the caller wants from the read stream or
+  * InvalidBlockNumber when done.
+@@ -308,7 +485,7 @@
+ 														   scan->rs_prefetch_block,
+ 														   scan->rs_dir);
+ 
+-	return scan->rs_prefetch_block;
++	return scan_order_apply(scan, scan->rs_prefetch_block, false);
+ }
+ 
+ /*
+@@ -364,6 +541,24 @@
+ 	bool		allow_sync;
+ 
+ 	/*
++	 * experiment: a scan keeps the block order it was started with.  A caller
++	 * that needs the physical order (a BRIN build, for example) does not allow
++	 * a synchronized start either; it gets the usual order.
++	 */
++	if (!keep_startblock)
++	{
++		if (scan_order_mode != 0 && (scan_order_group & (scan_order_group - 1)) != 0)
++			elog(ERROR, "scan_order_group must be a power of two");
++		if (scan_order_mode == 2 && ((scan_order_run & (scan_order_run - 1)) != 0 || scan_order_run > scan_order_group))
++			elog(ERROR, "scan_order_run must be a power of two, no larger than scan_order_group");
++		scan->rs_order_mode = ((scan->rs_base.rs_flags & SO_ALLOW_SYNC) != 0 &&
++							   scan->rs_base.rs_parallel == NULL) ? scan_order_mode : 0;
++		scan->rs_order_group = scan_order_group;
++		scan->rs_order_key = scan_order_key;
++		scan->rs_order_run = scan_order_run;
++	}
++
++	/*
+ 	 * Determine the number of blocks we have to scan.
+ 	 *
+ 	 * It is sufficient to do this once at scan start, since any tuples added
+@@ -734,7 +929,7 @@
+ 	 */
+ 	if (unlikely(scan->rs_dir != dir))
+ 	{
+-		scan->rs_prefetch_block = scan->rs_cblock;
++		scan->rs_prefetch_block = scan_order_apply(scan, scan->rs_cblock, true);
+ 		read_stream_reset(scan->rs_read_stream);
+ 	}
+ 
+@@ -743,6 +938,8 @@
+ 	scan->rs_cbuf = read_stream_next_buffer(scan->rs_read_stream, NULL);
+ 	if (BufferIsValid(scan->rs_cbuf))
+ 		scan->rs_cblock = BufferGetBlockNumber(scan->rs_cbuf);
++	if (unlikely(scan_trace_every > 0))
++		scan_trace_point(scan);
+ }
+ 
+ /*
+diff -ru a/src/backend/utils/misc/guc_parameters.dat b/src/backend/utils/misc/guc_parameters.dat
+--- a/src/backend/utils/misc/guc_parameters.dat	2026-12-23 15:44:51
++++ b/src/backend/utils/misc/guc_parameters.dat	2026-12-23 15:44:52
+@@ -2593,6 +2593,51 @@
+   boot_val => 'true',
+ },
+ 
++{ name => 'scan_order_group', type => 'int', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
++  short_desc => 'Number of heap blocks whose order is changed together (a power of two).',
++  flags => 'GUC_NOT_IN_SAMPLE',
++  variable => 'scan_order_group',
++  boot_val => '32',
++  min => '1',
++  max => '8192',
++},
++
++{ name => 'scan_order_key', type => 'int', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
++  short_desc => 'Rotation or seed of the block order inside a group.',
++  flags => 'GUC_NOT_IN_SAMPLE',
++  variable => 'scan_order_key',
++  boot_val => '0',
++  min => '0',
++  max => 'INT_MAX',
++},
++
++{ name => 'scan_order_mode', type => 'int', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
++  short_desc => 'Block order inside a group: 0 as stored, 1 rotated, 2 shuffled.',
++  flags => 'GUC_NOT_IN_SAMPLE',
++  variable => 'scan_order_mode',
++  boot_val => '0',
++  min => '0',
++  max => '2',
++},
++
++{ name => 'scan_order_run', type => 'int', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
++  short_desc => 'Blocks that stay together when the order of a group is shuffled (a power of two).',
++  flags => 'GUC_NOT_IN_SAMPLE',
++  variable => 'scan_order_run',
++  boot_val => '1',
++  min => '1',
++  max => '8192',
++},
++
++{ name => 'scan_trace_every', type => 'int', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
++  short_desc => 'Records the time of every n-th page of a serial heap scan (0 is off).',
++  flags => 'GUC_NOT_IN_SAMPLE',
++  variable => 'scan_trace_every',
++  boot_val => '0',
++  min => '0',
++  max => 'INT_MAX',
++},
++
+ { name => 'scram_iterations', type => 'int', context => 'PGC_USERSET', group => 'CONN_AUTH_AUTH',
+   short_desc => 'Sets the iteration count for SCRAM secret generation.',
+   flags => 'GUC_REPORT',
+diff -ru a/src/include/access/heapam.h b/src/include/access/heapam.h
+--- a/src/include/access/heapam.h	2026-12-23 15:44:51
++++ b/src/include/access/heapam.h	2026-12-23 15:44:52
+@@ -67,6 +67,10 @@
+ 
+ 	/* scan current state */
+ 	bool		rs_inited;		/* false = scan not init'd yet */
++	int			rs_order_mode;	/* experiment: scan_order_* at scan start */
++	int			rs_order_group;
++	int			rs_order_key;
++	int			rs_order_run;
+ 	OffsetNumber rs_coffset;	/* current offset # in non-page-at-a-time mode */
+ 	BlockNumber rs_cblock;		/* current block # in scan, if any */
+ 	Buffer		rs_cbuf;		/* current buffer in scan, if any */
+diff -ru a/src/include/access/tableam.h b/src/include/access/tableam.h
+--- a/src/include/access/tableam.h	2026-12-23 15:44:51
++++ b/src/include/access/tableam.h	2026-12-23 15:44:52
+@@ -32,6 +32,13 @@
+ extern PGDLLIMPORT char *default_table_access_method;
+ extern PGDLLIMPORT bool synchronize_seqscans;
+ 
++/* experiment: order of the blocks inside a group, and a position trace (heapam.c) */
++extern PGDLLIMPORT int scan_order_mode;
++extern PGDLLIMPORT int scan_order_group;
++extern PGDLLIMPORT int scan_order_key;
++extern PGDLLIMPORT int scan_order_run;
++extern PGDLLIMPORT int scan_trace_every;
++
+ 
+ /* forward references in this file */
+ typedef struct BulkInsertStateData BulkInsertStateData;

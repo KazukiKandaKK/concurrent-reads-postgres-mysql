@@ -1,0 +1,6 @@
+*.tgz
+compress/pool.txt
+compress/tmp/
+results/
+toastfix/patches/
+__pycache__/
