@@ -1,0 +1,26 @@
+# MySQL 9.7.4 four times from one tree: base as released | nocount without the two increments |
+# gate: btr_cur_n_non_sea counted only while the adaptive hash index is on | part: both counters in Counter::Shards<128>.
+FROM debian:trixie-slim AS b
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends g++ make cmake bison pkg-config libssl-dev libncurses-dev libtirpc-dev rpcsvc-proto libcurl4-openssl-dev libudev-dev libaio-dev perl ca-certificates > /dev/null
+ADD mysql-9.7.4.tar.gz /src
+ARG JOBS=10
+WORKDIR /src/mysql-9.7.4/bld
+RUN cmake .. -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g1 -DNDEBUG" -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -DNDEBUG" -DWITH_UNIT_TESTS=OFF -DWITH_ROUTER=OFF -DWITH_MYSQLX=OFF -DWITH_NDB=OFF -DWITH_AUTHENTICATION_CLIENT_PLUGINS=OFF -DCMAKE_INSTALL_PREFIX=/my > /cmake.log 2>&1 || { tail -30 /cmake.log; exit 1; }
+RUN make -j$JOBS mysqld mysql mysqladmin > /make.log 2>&1 || { grep -n "error" /make.log | head; tail -20 /make.log; exit 1; }
+RUN mkdir -p /out/base /out/nocount && cp runtime_output_directory/mysqld /out/base/ && cp runtime_output_directory/mysql /out/
+RUN apt-get install -y -qq --no-install-recommends patch > /dev/null; cp -a /src/mysql-9.7.4/storage/innobase /orig
+COPY gate.patch part.patch /
+RUN set -e; f=storage/innobase/btr/btr0cur.cc; cd ..; \
+  back() { for x in btr/btr0cur.cc include/btr0cur.h srv/srv0srv.cc srv/srv0mon.cc; do cmp -s /orig/$x storage/innobase/$x || cp /orig/$x storage/innobase/$x; done; }; \
+  for v in nocount gate part; do back; \
+    if [ $v = nocount ]; then sed -i 's/^ *btr_cur_n_\(non_\)\?sea++;$//' $f; ! grep -q 'btr_cur_n_.*++' $f; else patch -p1 < /$v.patch; fi; \
+    make -C bld -j$JOBS mysqld > /make-$v.log 2>&1 || { grep -n 'error' /make-$v.log | head; exit 1; }; \
+    mkdir -p /out/$v; cp bld/runtime_output_directory/mysqld /out/$v/; done; sha256sum /out/*/mysqld
+RUN mkdir -p /out/lib && find . \( -name 'libprotobuf-lite.so*' -o -name 'libabsl_*.so*' -o -name 'libicu*.so*' \) -exec cp -a {} /out/lib/ \; && ls -la /out/lib
+FROM debian:trixie-slim
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends libssl3t64 libncurses6 libtirpc3t64 libcurl4t64 libudev1 libaio1t64 libstdc++6 > /dev/null; useradd -r mysql
+COPY --from=b /out /out
+ENV LD_LIBRARY_PATH=/out/lib
+RUN ! ldd /out/*/mysqld /out/mysql | grep "not found"
+COPY entry.sh /entry.sh
+ENTRYPOINT ["bash", "/entry.sh"]

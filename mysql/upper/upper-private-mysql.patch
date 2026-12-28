@@ -1,0 +1,193 @@
+--- a/storage/innobase/btr/btr0cur.cc
++++ b/storage/innobase/btr/btr0cur.cc
+@@ -136,6 +136,147 @@
+ srv_refresh_innodb_monitor_stats().  Referenced by
+ srv_printf_innodb_monitor(). */
+ ulint btr_cur_n_sea_old = 0;
++
++/** Experiment: what 64 sessions that search one clustered
++index share on the way down.  innodb_btr_upper_private is a sum of
++  1  the root page is read from a copy that belongs to the thread
++  2  so are the internal pages below the root
++  4  the shared pages are visited (fixed and latched) as well, although the
++     search uses the copy: a control
++  8  index->lock is not taken
++ 16  the search is counted in btr_cur_n_non_sea, as in the released code
++16 is the released code; 0 is the released code without the counter.
++Only searches of a clustered index in the schema "bench" that end at a leaf with
++an S-latch take the new path.  Nothing notices that a copy is out of date: this
++is for tables that nobody writes to. */
++ulong srv_btr_upper_private = 16;
++
++namespace {
++struct Upper_copy {
++  page_id_t id{SPACE_UNKNOWN, FIL_NULL};
++  /** control block copied from the shared one; its frame is our copy */
++  buf_block_t *block{nullptr};
++};
++constexpr size_t UPPER_SLOTS = 256;
++constexpr size_t UPPER_PROBES = 8;
++thread_local Upper_copy *upper_copies = nullptr;
++
++inline size_t upper_slot(const page_id_t &id, size_t i) {
++  return (id.page_no() + id.space() * 31 + i) % UPPER_SLOTS;
++}
++
++inline buf_block_t *upper_get(const page_id_t &id) {
++  if (upper_copies == nullptr) return nullptr;
++  for (size_t i = 0; i < UPPER_PROBES; i++) {
++    Upper_copy &c = upper_copies[upper_slot(id, i)];
++    if (c.id == id) return c.block;
++  }
++  return nullptr;
++}
++
++/** Copies a page that the caller has latched.  The memory is never freed. */
++[[gnu::noinline]] buf_block_t *upper_put(const page_id_t &id,
++                                         const buf_block_t *shared) {
++  if (upper_copies == nullptr) upper_copies = new Upper_copy[UPPER_SLOTS];
++  Upper_copy *c = &upper_copies[upper_slot(id, 0)];
++  for (size_t i = 0; i < UPPER_PROBES; i++) {
++    Upper_copy *q = &upper_copies[upper_slot(id, i)];
++    if (q->block == nullptr) {
++      c = q;
++      break;
++    }
++  }
++  if (c->block == nullptr) {
++    c->block = static_cast<buf_block_t *>(
++        aligned_alloc(64, ut_calc_align(sizeof(buf_block_t), 64)));
++    c->block->frame =
++        static_cast<byte *>(aligned_alloc(UNIV_PAGE_SIZE, UNIV_PAGE_SIZE));
++  }
++  byte *frame = c->block->frame;
++  memcpy(static_cast<void *>(c->block), static_cast<const void *>(shared),
++         sizeof(buf_block_t));
++  c->block->frame = frame;
++  memcpy(frame, shared->frame, UNIV_PAGE_SIZE);
++  c->id = id;
++  return c->block;
++}
++
++/** The way down for the cases above.
++@return false if nothing was done and the released code has to do the search */
++bool upper_search(dict_index_t *index, const dtuple_t *tuple,
++                  page_cur_mode_t mode, btr_cur_t *cursor, const char *file,
++                  ulint line, mtr_t *mtr, ulong how) {
++  const space_id_t space = dict_index_get_space(index);
++  const page_size_t page_size(dict_table_page_size(index->table));
++  const page_cur_mode_t page_mode = mode == PAGE_CUR_GE ? PAGE_CUR_L : mode;
++  page_id_t page_id(space, dict_index_get_page(index));
++  page_cur_t *page_cursor = btr_cur_get_page_cur(cursor);
++  buf_block_t *held[BTR_MAX_LEVELS];
++  ulint held_at[BTR_MAX_LEVELS];
++  ulint n_held = 0, up_match = 0, low_match = 0, height = ULINT_UNDEFINED;
++  mem_heap_t *heap = nullptr;
++  ulint offsets_[REC_OFFS_NORMAL_SIZE];
++  ulint *offsets = offsets_;
++  rec_offs_init(offsets_);
++
++  const ulint savepoint = mtr_set_savepoint(mtr);
++  if (!(how & 8)) mtr_s_lock(dict_index_get_lock(index), mtr, UT_LOCATION_HERE);
++
++  do {
++    const bool root = height == ULINT_UNDEFINED;
++    const bool use = how & (root ? 1 : 2);
++    buf_block_t *block = use ? upper_get(page_id) : nullptr;
++
++    if (block == nullptr || (how & 4)) {
++      held_at[n_held] = mtr_set_savepoint(mtr);
++      buf_block_t *shared = buf_page_get_gen(
++          page_id, page_size, RW_S_LATCH,
++          root ? index->search_info->root_guess : nullptr,
++          cursor->m_fetch_mode, {file, line}, mtr);
++      held[n_held++] = shared;
++      if (root) {
++        if (page_is_leaf(buf_block_get_frame(shared))) {
++          mtr_release_block_at_savepoint(mtr, held_at[0], shared);
++          if (!(how & 8))
++            mtr_release_s_latch_at_savepoint(mtr, savepoint,
++                                             dict_index_get_lock(index));
++          return false;
++        }
++        index->search_info->root_guess = shared;
++      }
++      if (block == nullptr) block = use ? upper_put(page_id, shared) : shared;
++    }
++    if (root) {
++      height = btr_page_get_level(buf_block_get_frame(block));
++      cursor->tree_height = height + 1;
++    }
++    page_cur_search_with_match(block, index, tuple, page_mode, &up_match,
++                               &low_match, page_cursor, nullptr);
++    const rec_t *node_ptr = page_cur_get_rec(page_cursor);
++    offsets = rec_get_offsets(node_ptr, index, offsets, ULINT_UNDEFINED,
++                              UT_LOCATION_HERE, &heap);
++    page_id.reset(space, btr_node_ptr_get_child_page_no(node_ptr, offsets));
++  } while (--height > 0);
++
++  buf_block_t *leaf =
++      buf_page_get_gen(page_id, page_size, RW_S_LATCH, nullptr,
++                       cursor->m_fetch_mode, {file, line}, mtr);
++  if (!(how & 8))
++    mtr_release_s_latch_at_savepoint(mtr, savepoint,
++                                     dict_index_get_lock(index));
++  for (ulint i = 0; i < n_held; i++)
++    mtr_release_block_at_savepoint(mtr, held_at[i], held[i]);
++
++  page_cur_search_with_match(leaf, index, tuple, mode, &up_match, &low_match,
++                             page_cursor, nullptr);
++  cursor->low_match = low_match;
++  cursor->low_bytes = 0;
++  cursor->up_match = up_match;
++  cursor->up_bytes = 0;
++  if (heap != nullptr) mem_heap_free(heap);
++  return true;
++}
++}  // namespace
+ 
+ #ifdef UNIV_DEBUG
+ /* Flag to limit optimistic insert records */
+@@ -795,7 +936,17 @@
+ 
+     return;
+   }
+-  btr_cur_n_non_sea++;
++  const ulong how = srv_btr_upper_private;
++  if (how & 16) btr_cur_n_non_sea++;
++  if ((how & 15) && level == 0 && latch_mode == BTR_SEARCH_LEAF &&
++      (mode == PAGE_CUR_LE || mode == PAGE_CUR_GE) && btr_op == BTR_NO_OP &&
++      !estimate && !modify_external && !s_latch_by_caller &&
++      !has_search_latch && !srv_read_only_mode && !btr_search_enabled &&
++      index->is_clustered() && !dict_index_is_ibuf(index) &&
++      strncmp(index->table->name.m_name, "bench/", 6) == 0 &&
++      upper_search(index, tuple, mode, cursor, file, line, mtr, how)) {
++    return;
++  }
+   DBUG_EXECUTE_IF("non_ahi_search",
+                   assert(!strcmp(index->table->name.m_name, "test/t1")););
+ 
+--- a/storage/innobase/handler/ha_innodb.cc
++++ b/storage/innobase/handler/ha_innodb.cc
+@@ -22507,6 +22507,13 @@
+     " statistics (by ANALYZE, default 20)",
+     nullptr, nullptr, 20, 1, ~0ULL, 0);
+ 
++extern ulong srv_btr_upper_private;
++static MYSQL_SYSVAR_ULONG(
++    btr_upper_private, srv_btr_upper_private, PLUGIN_VAR_RQCMDARG,
++    "Experiment: 1 root and 2 internal pages from copies of the thread, 4 visit"
++    " the shared pages too, 8 no index lock, 16 count the search.",
++    nullptr, nullptr, 16, 0, 31, 0);
++
+ static MYSQL_SYSVAR_BOOL(
+     adaptive_hash_index, srv_btr_search_enabled, PLUGIN_VAR_OPCMDARG,
+     "Enable InnoDB adaptive hash index (enabled by default). "
+@@ -23672,6 +23679,7 @@
+     MYSQL_SYSVAR(stats_persistent_sample_pages),
+     MYSQL_SYSVAR(stats_auto_recalc),
+     MYSQL_SYSVAR(adaptive_hash_index),
++    MYSQL_SYSVAR(btr_upper_private),
+     MYSQL_SYSVAR(adaptive_hash_index_parts),
+     MYSQL_SYSVAR(stats_method),
+     MYSQL_SYSVAR(replication_delay),

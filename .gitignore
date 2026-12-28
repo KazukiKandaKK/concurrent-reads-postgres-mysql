@@ -1,6 +1,8 @@
 *.tgz
+*.tar.gz
 compress/pool.txt
 compress/tmp/
 results/
 toastfix/patches/
 __pycache__/
+mysql/upper/build/

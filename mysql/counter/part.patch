@@ -1,0 +1,100 @@
+diff -ru a/storage/innobase/btr/btr0cur.cc b/storage/innobase/btr/btr0cur.cc
+--- a/storage/innobase/btr/btr0cur.cc	2026-12-27 14:58:46
++++ b/storage/innobase/btr/btr0cur.cc	2026-12-27 14:58:47
+@@ -125,10 +125,10 @@
+ constexpr uint32_t BTR_CUR_FINE_HISTORY_LENGTH = 100000;
+ 
+ /** Number of searches down the B-tree in btr_cur_search_to_nth_level(). */
+-ulint btr_cur_n_non_sea = 0;
++Counter::Shards<128> btr_cur_n_non_sea;
+ /** Number of successful adaptive hash index lookups in
+ btr_cur_search_to_nth_level(). */
+-ulint btr_cur_n_sea = 0;
++Counter::Shards<128> btr_cur_n_sea;
+ /** Old value of btr_cur_n_non_sea.  Copied by
+ srv_refresh_innodb_monitor_stats().  Referenced by
+ srv_printf_innodb_monitor(). */
+@@ -792,11 +792,11 @@
+     ut_ad(cursor->up_match != ULINT_UNDEFINED || mode != PAGE_CUR_GE);
+     ut_ad(cursor->up_match != ULINT_UNDEFINED || mode != PAGE_CUR_LE);
+     ut_ad(cursor->low_match != ULINT_UNDEFINED || mode != PAGE_CUR_LE);
+-    btr_cur_n_sea++;
++    Counter::inc(btr_cur_n_sea, ut::this_thread_hash);
+ 
+     return;
+   }
+-  btr_cur_n_non_sea++;
++  Counter::inc(btr_cur_n_non_sea, ut::this_thread_hash);
+   DBUG_EXECUTE_IF("non_ahi_search",
+                   assert(!strcmp(index->table->name.m_name, "test/t1")););
+ 
+diff -ru a/storage/innobase/include/btr0cur.h b/storage/innobase/include/btr0cur.h
+--- a/storage/innobase/include/btr0cur.h	2026-12-27 14:58:46
++++ b/storage/innobase/include/btr0cur.h	2026-12-27 14:58:47
+@@ -42,6 +42,7 @@
+ #include "gis0type.h"
+ #include "page0cur.h"
+ #include "univ.i"
++#include "ut0counter.h"
+ 
+ /** Mode flags for btr_cur operations; these can be ORed */
+ enum {
+@@ -757,10 +758,10 @@
+ constexpr uint32_t BTR_CUR_RETRY_SLEEP_TIME_MS = 50;
+ 
+ /** Number of searches down the B-tree in btr_cur_search_to_nth_level(). */
+-extern ulint btr_cur_n_non_sea;
++extern Counter::Shards<128> btr_cur_n_non_sea;
+ /** Number of successful adaptive hash index lookups in
+ btr_cur_search_to_nth_level(). */
+-extern ulint btr_cur_n_sea;
++extern Counter::Shards<128> btr_cur_n_sea;
+ /** Old value of btr_cur_n_non_sea.  Copied by
+ srv_refresh_innodb_monitor_stats().  Referenced by
+ srv_printf_innodb_monitor(). */
+diff -ru a/storage/innobase/srv/srv0mon.cc b/storage/innobase/srv/srv0mon.cc
+--- a/storage/innobase/srv/srv0mon.cc	2026-12-27 14:58:46
++++ b/storage/innobase/srv/srv0mon.cc	2026-12-27 14:58:47
+@@ -1991,11 +1991,11 @@
+       value = log_sys->m_capacity.adaptive_flush_max_age();
+       break;
+     case MONITOR_OVLD_ADAPTIVE_HASH_SEARCH:
+-      value = btr_cur_n_sea;
++      value = Counter::total(btr_cur_n_sea);
+       break;
+ 
+     case MONITOR_OVLD_ADAPTIVE_HASH_SEARCH_BTREE:
+-      value = btr_cur_n_non_sea;
++      value = Counter::total(btr_cur_n_non_sea);
+       break;
+ 
+     default:
+diff -ru a/storage/innobase/srv/srv0srv.cc b/storage/innobase/srv/srv0srv.cc
+--- a/storage/innobase/srv/srv0srv.cc	2026-12-27 14:58:46
++++ b/storage/innobase/srv/srv0srv.cc	2026-12-27 14:58:47
+@@ -1302,8 +1302,8 @@
+ 
+   os_aio_refresh_stats();
+ 
+-  btr_cur_n_sea_old = btr_cur_n_sea;
+-  btr_cur_n_non_sea_old = btr_cur_n_non_sea;
++  btr_cur_n_sea_old = Counter::total(btr_cur_n_sea);
++  btr_cur_n_non_sea_old = Counter::total(btr_cur_n_non_sea);
+ 
+   log_refresh_stats(*log_sys);
+ 
+@@ -1455,10 +1455,10 @@
+   }
+ 
+   fprintf(file, "%.2f hash searches/s, %.2f non-hash searches/s\n",
+-          (btr_cur_n_sea - btr_cur_n_sea_old) / time_elapsed,
+-          (btr_cur_n_non_sea - btr_cur_n_non_sea_old) / time_elapsed);
+-  btr_cur_n_sea_old = btr_cur_n_sea;
+-  btr_cur_n_non_sea_old = btr_cur_n_non_sea;
++          (Counter::total(btr_cur_n_sea) - btr_cur_n_sea_old) / time_elapsed,
++          (Counter::total(btr_cur_n_non_sea) - btr_cur_n_non_sea_old) / time_elapsed);
++  btr_cur_n_sea_old = Counter::total(btr_cur_n_sea);
++  btr_cur_n_non_sea_old = Counter::total(btr_cur_n_non_sea);
+ 
+   fputs(
+       "---\n"

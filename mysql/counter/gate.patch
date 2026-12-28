@@ -1,0 +1,12 @@
+diff -ru a/storage/innobase/btr/btr0cur.cc g/storage/innobase/btr/btr0cur.cc
+--- a/storage/innobase/btr/btr0cur.cc	2026-12-27 14:58:46
++++ g/storage/innobase/btr/btr0cur.cc	2026-12-27 14:58:47
+@@ -796,7 +796,7 @@
+ 
+     return;
+   }
+-  btr_cur_n_non_sea++;
++  if (btr_search_enabled) btr_cur_n_non_sea++;
+   DBUG_EXECUTE_IF("non_ahi_search",
+                   assert(!strcmp(index->table->name.m_name, "test/t1")););
+ 
